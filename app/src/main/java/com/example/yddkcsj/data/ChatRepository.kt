@@ -12,6 +12,26 @@ class ChatRepository(context: Context) {
     private val dbHelper = ChatDatabaseHelper(context.applicationContext)
     private val lock = Any()
 
+    init {
+        recoverInterruptedStreams()
+    }
+
+    private fun recoverInterruptedStreams() = synchronized(lock) {
+        val db = dbHelper.writableDatabase
+        val now = System.currentTimeMillis()
+        db.execSQL(
+            """
+            UPDATE messages
+            SET content = CASE WHEN content = '' THEN '（生成已中断）' ELSE content END,
+                status = 'done',
+                sync_status = 0,
+                updated_at = ?
+            WHERE status = 'streaming' AND is_deleted = 0
+            """.trimIndent(),
+            arrayOf(now)
+        )
+    }
+
     fun getProvidersJson(): String = synchronized(lock) {
         val db = dbHelper.readableDatabase
         val arr = JSONArray()
@@ -20,6 +40,7 @@ class ChatRepository(context: Context) {
             SELECT id, name, base_url, api_key, model, system_prompt, temperature, max_context,
                    is_default, remote_id, sync_status, created_at, updated_at
             FROM providers
+            WHERE is_deleted = 0
             ORDER BY is_default DESC, updated_at DESC
             """.trimIndent(),
             null
@@ -69,8 +90,12 @@ class ChatRepository(context: Context) {
                 isDefault = true
             }
             if (isDefault) {
-                val resetValues = ContentValues().apply { put("is_default", 0) }
-                db.update("providers", resetValues, "id != ?", arrayOf(id))
+                val resetValues = ContentValues().apply {
+                    put("is_default", 0)
+                    put("sync_status", 0)
+                    put("updated_at", now)
+                }
+                db.update("providers", resetValues, "id != ? AND is_deleted = 0 AND is_default = 1", arrayOf(id))
             }
 
             val values = ContentValues().apply {
@@ -83,6 +108,7 @@ class ChatRepository(context: Context) {
                 put("temperature", temperature)
                 put("max_context", maxContext)
                 put("is_default", if (isDefault) 1 else 0)
+                put("is_deleted", 0)
                 put("sync_status", 0)
                 put("created_at", createdAt)
                 put("updated_at", now)
@@ -111,22 +137,33 @@ class ChatRepository(context: Context) {
 
     fun deleteProvider(id: String): Boolean = synchronized(lock) {
         val db = dbHelper.writableDatabase
+        val now = System.currentTimeMillis()
         db.beginTransaction()
         try {
             val wasDefault = db.rawQuery(
-                "SELECT is_default FROM providers WHERE id = ?",
+                "SELECT is_default FROM providers WHERE id = ? AND is_deleted = 0",
                 arrayOf(id)
             ).use { c -> if (c.moveToFirst()) c.getInt(0) == 1 else false }
 
-            val deleted = db.delete("providers", "id = ?", arrayOf(id)) > 0
+            val delValues = ContentValues().apply {
+                put("is_deleted", 1)
+                put("is_default", 0)
+                put("sync_status", 0)
+                put("updated_at", now)
+            }
+            val deleted = db.update("providers", delValues, "id = ? AND is_deleted = 0", arrayOf(id)) > 0
             if (deleted && wasDefault) {
                 db.rawQuery(
-                    "SELECT id FROM providers ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT id FROM providers WHERE is_deleted = 0 ORDER BY updated_at DESC LIMIT 1",
                     null
                 ).use { c ->
                     if (c.moveToFirst()) {
                         val nextId = c.getString(0)
-                        val cv = ContentValues().apply { put("is_default", 1) }
+                        val cv = ContentValues().apply {
+                            put("is_default", 1)
+                            put("sync_status", 0)
+                            put("updated_at", now)
+                        }
                         db.update("providers", cv, "id = ?", arrayOf(nextId))
                     }
                 }
@@ -145,8 +182,9 @@ class ChatRepository(context: Context) {
             """
             SELECT s.id, s.title, s.provider_id, s.model, s.system_prompt, s.remote_id,
                    s.sync_status, s.created_at, s.updated_at,
-                   (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS msg_count
+                   (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.is_deleted = 0) AS msg_count
             FROM sessions s
+            WHERE s.is_deleted = 0
             ORDER BY s.updated_at DESC
             """.trimIndent(),
             null
@@ -186,6 +224,7 @@ class ChatRepository(context: Context) {
             put("provider_id", providerId)
             put("model", model)
             put("system_prompt", systemPrompt)
+            put("is_deleted", 0)
             put("sync_status", 0)
             put("created_at", now)
             put("updated_at", now)
@@ -228,7 +267,29 @@ class ChatRepository(context: Context) {
     }
 
     fun deleteSession(id: String): Boolean = synchronized(lock) {
-        dbHelper.writableDatabase.delete("sessions", "id = ?", arrayOf(id)) > 0
+        val db = dbHelper.writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            val sessionValues = ContentValues().apply {
+                put("is_deleted", 1)
+                put("sync_status", 0)
+                put("updated_at", now)
+            }
+            val deleted = db.update("sessions", sessionValues, "id = ? AND is_deleted = 0", arrayOf(id)) > 0
+
+            val msgValues = ContentValues().apply {
+                put("is_deleted", 1)
+                put("sync_status", 0)
+                put("updated_at", now)
+            }
+            db.update("messages", msgValues, "session_id = ? AND is_deleted = 0", arrayOf(id))
+
+            db.setTransactionSuccessful()
+            deleted
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getMessagesJson(sessionId: String): String = synchronized(lock) {
@@ -236,9 +297,9 @@ class ChatRepository(context: Context) {
         val arr = JSONArray()
         db.rawQuery(
             """
-            SELECT id, session_id, role, content, reasoning, status, remote_id, sync_status, created_at
+            SELECT id, session_id, role, content, reasoning, status, remote_id, sync_status, created_at, updated_at
             FROM messages
-            WHERE session_id = ?
+            WHERE session_id = ? AND is_deleted = 0
             ORDER BY created_at ASC, rowid ASC
             """.trimIndent(),
             arrayOf(sessionId)
@@ -255,6 +316,7 @@ class ChatRepository(context: Context) {
                         put("remoteId", if (cursor.isNull(6)) JSONObject.NULL else cursor.getString(6))
                         put("syncStatus", cursor.getInt(7))
                         put("createdAt", cursor.getLong(8))
+                        put("updatedAt", cursor.getLong(9))
                     }
                 )
             }
@@ -283,8 +345,10 @@ class ChatRepository(context: Context) {
                 put("content", content)
                 put("reasoning", reasoning)
                 put("status", status)
+                put("is_deleted", 0)
                 put("sync_status", 0)
                 put("created_at", createdAt)
+                put("updated_at", createdAt)
             }
             db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
 
@@ -307,6 +371,7 @@ class ChatRepository(context: Context) {
             put("status", status)
             put("syncStatus", 0)
             put("createdAt", createdAt)
+            put("updatedAt", createdAt)
         }.toString()
     }
 
@@ -322,6 +387,7 @@ class ChatRepository(context: Context) {
                 if (obj.has("reasoning")) put("reasoning", obj.getString("reasoning"))
                 if (obj.has("status")) put("status", obj.getString("status"))
                 put("sync_status", 0)
+                put("updated_at", now)
             }
             db.update("messages", values, "id = ?", arrayOf(id))
 
@@ -341,11 +407,23 @@ class ChatRepository(context: Context) {
     }
 
     fun deleteMessage(id: String): Boolean = synchronized(lock) {
-        dbHelper.writableDatabase.delete("messages", "id = ?", arrayOf(id)) > 0
+        val now = System.currentTimeMillis()
+        val values = ContentValues().apply {
+            put("is_deleted", 1)
+            put("sync_status", 0)
+            put("updated_at", now)
+        }
+        dbHelper.writableDatabase.update("messages", values, "id = ? AND is_deleted = 0", arrayOf(id)) > 0
     }
 
     fun clearSessionMessages(sessionId: String): Boolean = synchronized(lock) {
-        dbHelper.writableDatabase.delete("messages", "session_id = ?", arrayOf(sessionId)) >= 0
+        val now = System.currentTimeMillis()
+        val values = ContentValues().apply {
+            put("is_deleted", 1)
+            put("sync_status", 0)
+            put("updated_at", now)
+        }
+        dbHelper.writableDatabase.update("messages", values, "session_id = ? AND is_deleted = 0", arrayOf(sessionId)) >= 0
     }
 
     fun getSettingsJson(): String = synchronized(lock) {
@@ -375,12 +453,12 @@ class ChatRepository(context: Context) {
 
     fun getDbStatsJson(context: Context): String = synchronized(lock) {
         val db = dbHelper.readableDatabase
-        val providerCount = queryCount(db, "SELECT COUNT(*) FROM providers")
-        val sessionCount = queryCount(db, "SELECT COUNT(*) FROM sessions")
-        val messageCount = queryCount(db, "SELECT COUNT(*) FROM messages")
+        val providerCount = queryCount(db, "SELECT COUNT(*) FROM providers WHERE is_deleted = 0")
+        val sessionCount = queryCount(db, "SELECT COUNT(*) FROM sessions WHERE is_deleted = 0")
+        val messageCount = queryCount(db, "SELECT COUNT(*) FROM messages WHERE is_deleted = 0")
         val pendingSync = queryCount(db, "SELECT COUNT(*) FROM providers WHERE sync_status = 0") +
             queryCount(db, "SELECT COUNT(*) FROM sessions WHERE sync_status = 0") +
-            queryCount(db, "SELECT COUNT(*) FROM messages WHERE sync_status = 0")
+            queryCount(db, "SELECT COUNT(*) FROM messages WHERE sync_status = 0 AND status != 'streaming'")
 
         JSONObject().apply {
             put("engine", "Android SQLite")
@@ -407,7 +485,7 @@ class ChatRepository(context: Context) {
         val messages = JSONArray()
         val db = dbHelper.readableDatabase
         db.rawQuery(
-            "SELECT id, session_id, role, content, reasoning, status, created_at FROM messages ORDER BY created_at ASC",
+            "SELECT id, session_id, role, content, reasoning, status, created_at FROM messages WHERE is_deleted = 0 ORDER BY created_at ASC",
             null
         ).use { cursor ->
             while (cursor.moveToNext()) {
@@ -448,7 +526,7 @@ class ChatRepository(context: Context) {
         db.rawQuery(
             """
             SELECT id, name, base_url, model, system_prompt, temperature, max_context,
-                   is_default, created_at, updated_at
+                   is_default, is_deleted, created_at, updated_at
             FROM providers WHERE sync_status = 0
             """.trimIndent(),
             null
@@ -464,9 +542,9 @@ class ChatRepository(context: Context) {
                         put("temperature", c.getDouble(5))
                         put("maxContext", c.getInt(6))
                         put("isDefault", c.getInt(7) == 1)
-                        put("isDeleted", false)
-                        put("createdAt", c.getLong(8))
-                        put("updatedAt", c.getLong(9))
+                        put("isDeleted", c.getInt(8) == 1)
+                        put("createdAt", c.getLong(9))
+                        put("updatedAt", c.getLong(10))
                     }
                 )
             }
@@ -474,10 +552,10 @@ class ChatRepository(context: Context) {
 
         db.rawQuery(
             """
-            SELECT id, title, provider_id, model, system_prompt, created_at, updated_at
+            SELECT id, title, provider_id, model, system_prompt, is_deleted, created_at, updated_at
             FROM sessions
             WHERE sync_status = 0
-               OR id IN (SELECT DISTINCT session_id FROM messages WHERE sync_status = 0)
+               OR id IN (SELECT DISTINCT session_id FROM messages WHERE sync_status = 0 AND status != 'streaming')
             """.trimIndent(),
             null
         ).use { c ->
@@ -489,9 +567,9 @@ class ChatRepository(context: Context) {
                         put("providerId", if (c.isNull(2)) "" else c.getString(2))
                         put("model", c.getString(3))
                         put("systemPrompt", c.getString(4))
-                        put("isDeleted", false)
-                        put("createdAt", c.getLong(5))
-                        put("updatedAt", c.getLong(6))
+                        put("isDeleted", c.getInt(5) == 1)
+                        put("createdAt", c.getLong(6))
+                        put("updatedAt", c.getLong(7))
                     }
                 )
             }
@@ -499,7 +577,7 @@ class ChatRepository(context: Context) {
 
         db.rawQuery(
             """
-            SELECT id, session_id, role, content, reasoning, status, created_at
+            SELECT id, session_id, role, content, reasoning, status, is_deleted, created_at, updated_at
             FROM messages WHERE sync_status = 0 AND status != 'streaming'
             ORDER BY created_at ASC
             """.trimIndent(),
@@ -514,8 +592,9 @@ class ChatRepository(context: Context) {
                         put("content", c.getString(3))
                         put("reasoning", c.getString(4))
                         put("status", c.getString(5))
-                        put("isDeleted", false)
-                        put("createdAt", c.getLong(6))
+                        put("isDeleted", c.getInt(6) == 1)
+                        put("createdAt", c.getLong(7))
+                        put("updatedAt", c.getLong(8))
                     }
                 )
             }
@@ -563,17 +642,33 @@ class ChatRepository(context: Context) {
                 val r = providers.getJSONObject(i)
                 val id = r.getString("id")
                 val remoteUpdated = r.optLong("updatedAt", 0L)
-                if (r.optBoolean("isDeleted", false)) {
-                    if (db.delete("providers", "id = ?", arrayOf(id)) > 0) providersMerged++
-                    continue
+                var localUpdated = -1L
+                var localIsDeleted = 0
+                db.rawQuery(
+                    "SELECT updated_at, is_deleted FROM providers WHERE id = ?", arrayOf(id)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        localUpdated = c.getLong(0)
+                        localIsDeleted = c.getInt(1)
+                    }
                 }
-                val localUpdated = db.rawQuery(
-                    "SELECT updated_at FROM providers WHERE id = ?", arrayOf(id)
-                ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
 
                 if (localUpdated >= 0 && remoteUpdated < localUpdated) continue
 
-                val hasAny = queryCount(db, "SELECT COUNT(*) FROM providers") > 0
+                if (r.optBoolean("isDeleted", false)) {
+                    if (localUpdated >= 0) {
+                        val delValues = ContentValues().apply {
+                            put("is_deleted", 1)
+                            put("is_default", 0)
+                            put("sync_status", 1)
+                            put("updated_at", remoteUpdated)
+                        }
+                        db.update("providers", delValues, "id = ?", arrayOf(id))
+                        if (localIsDeleted == 0) providersMerged++
+                    }
+                    continue
+                }
+
                 val values = ContentValues().apply {
                     put("name", r.optString("name", "Custom Provider"))
                     put("base_url", r.optString("baseUrl", ""))
@@ -581,6 +676,7 @@ class ChatRepository(context: Context) {
                     put("system_prompt", r.optString("systemPrompt", ""))
                     put("temperature", r.optDouble("temperature", 0.7))
                     put("max_context", r.optInt("maxContext", 20))
+                    put("is_deleted", 0)
                     put("sync_status", 1)
                     put("updated_at", remoteUpdated)
                 }
@@ -589,32 +685,62 @@ class ChatRepository(context: Context) {
                 } else {
                     values.put("id", id)
                     values.put("api_key", "")
-                    values.put("is_default", if (!hasAny && r.optBoolean("isDefault", false)) 1 else 0)
+                    values.put("is_default", if (r.optBoolean("isDefault", false)) 1 else 0)
                     values.put("created_at", r.optLong("createdAt", remoteUpdated))
                     db.insert("providers", null, values)
                 }
                 providersMerged++
             }
 
+            normalizeDefaultProvider(db)
+
             for (i in 0 until sessions.length()) {
                 val r = sessions.getJSONObject(i)
                 val id = r.getString("id")
                 val remoteUpdated = r.optLong("updatedAt", 0L)
-                if (r.optBoolean("isDeleted", false)) {
-                    if (db.delete("sessions", "id = ?", arrayOf(id)) > 0) sessionsMerged++
-                    continue
+                var localUpdated = -1L
+                var localIsDeleted = 0
+                db.rawQuery(
+                    "SELECT updated_at, is_deleted FROM sessions WHERE id = ?", arrayOf(id)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        localUpdated = c.getLong(0)
+                        localIsDeleted = c.getInt(1)
+                    }
                 }
-                val localUpdated = db.rawQuery(
-                    "SELECT updated_at FROM sessions WHERE id = ?", arrayOf(id)
-                ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
 
                 if (localUpdated >= 0 && remoteUpdated < localUpdated) continue
+
+                if (r.optBoolean("isDeleted", false)) {
+                    if (localUpdated >= 0) {
+                        val delSession = ContentValues().apply {
+                            put("is_deleted", 1)
+                            put("sync_status", 1)
+                            put("updated_at", remoteUpdated)
+                        }
+                        db.update("sessions", delSession, "id = ?", arrayOf(id))
+                        val delMsgs = ContentValues().apply {
+                            put("is_deleted", 1)
+                            put("sync_status", 1)
+                            put("updated_at", remoteUpdated)
+                        }
+                        db.update(
+                            "messages",
+                            delMsgs,
+                            "session_id = ? AND is_deleted = 0 AND updated_at <= ?",
+                            arrayOf(id, remoteUpdated.toString())
+                        )
+                        if (localIsDeleted == 0) sessionsMerged++
+                    }
+                    continue
+                }
 
                 val values = ContentValues().apply {
                     put("title", r.optString("title", "新对话"))
                     put("provider_id", r.optString("providerId", ""))
                     put("model", r.optString("model", ""))
                     put("system_prompt", r.optString("systemPrompt", ""))
+                    put("is_deleted", 0)
                     put("sync_status", 1)
                     put("updated_at", remoteUpdated)
                 }
@@ -631,13 +757,36 @@ class ChatRepository(context: Context) {
             for (i in 0 until messages.length()) {
                 val r = messages.getJSONObject(i)
                 val id = r.getString("id")
+                val remoteUpdated = r.optLong("updatedAt", r.optLong("createdAt", 0L))
+                var localUpdated = -1L
+                var localIsDeleted = 0
+                db.rawQuery(
+                    "SELECT updated_at, is_deleted FROM messages WHERE id = ?", arrayOf(id)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        localUpdated = c.getLong(0)
+                        localIsDeleted = c.getInt(1)
+                    }
+                }
+
+                if (localUpdated >= 0 && remoteUpdated < localUpdated) continue
+
                 if (r.optBoolean("isDeleted", false)) {
-                    if (db.delete("messages", "id = ?", arrayOf(id)) > 0) messagesMerged++
+                    if (localUpdated >= 0) {
+                        val delMsg = ContentValues().apply {
+                            put("is_deleted", 1)
+                            put("sync_status", 1)
+                            put("updated_at", remoteUpdated)
+                        }
+                        db.update("messages", delMsg, "id = ?", arrayOf(id))
+                        if (localIsDeleted == 0) messagesMerged++
+                    }
                     continue
                 }
+
                 val sessionId = r.getString("sessionId")
                 val parentExists = queryCountArgs(
-                    db, "SELECT COUNT(*) FROM sessions WHERE id = ?", arrayOf(sessionId)
+                    db, "SELECT COUNT(*) FROM sessions WHERE id = ? AND is_deleted = 0", arrayOf(sessionId)
                 ) > 0
                 if (!parentExists) continue
 
@@ -648,8 +797,10 @@ class ChatRepository(context: Context) {
                     put("content", r.optString("content", ""))
                     put("reasoning", r.optString("reasoning", ""))
                     put("status", r.optString("status", "done"))
+                    put("is_deleted", 0)
                     put("sync_status", 1)
-                    put("created_at", r.optLong("createdAt", System.currentTimeMillis()))
+                    put("created_at", r.optLong("createdAt", remoteUpdated))
+                    put("updated_at", remoteUpdated)
                 }
                 db.insertWithOnConflict("messages", null, values, SQLiteDatabase.CONFLICT_REPLACE)
                 messagesMerged++
@@ -666,11 +817,43 @@ class ChatRepository(context: Context) {
         }.toString()
     }
 
-    private fun markTable(db: SQLiteDatabase, table: String, ids: JSONArray?) {
-        if (ids == null) return
+    private fun normalizeDefaultProvider(db: SQLiteDatabase) {
+        val activeCount = queryCount(db, "SELECT COUNT(*) FROM providers WHERE is_deleted = 0")
+        if (activeCount == 0) return
+        val defaultCount = queryCount(db, "SELECT COUNT(*) FROM providers WHERE is_deleted = 0 AND is_default = 1")
+        if (defaultCount == 1) return
+
+        val keepId = db.rawQuery(
+            if (defaultCount > 1) {
+                "SELECT id FROM providers WHERE is_deleted = 0 AND is_default = 1 ORDER BY updated_at DESC LIMIT 1"
+            } else {
+                "SELECT id FROM providers WHERE is_deleted = 0 ORDER BY updated_at DESC LIMIT 1"
+            },
+            null
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return
+
+        val resetCv = ContentValues().apply { put("is_default", 0) }
+        db.update("providers", resetCv, "is_deleted = 0 AND id != ?", arrayOf(keepId))
+
+        val setCv = ContentValues().apply { put("is_default", 1) }
+        db.update("providers", setCv, "id = ?", arrayOf(keepId))
+    }
+
+    private fun markTable(db: SQLiteDatabase, table: String, items: JSONArray?) {
+        if (items == null) return
         val cv = ContentValues().apply { put("sync_status", 1) }
-        for (i in 0 until ids.length()) {
-            db.update(table, cv, "id = ?", arrayOf(ids.getString(i)))
+        for (i in 0 until items.length()) {
+            val item = items.opt(i)
+            if (item is JSONObject) {
+                val id = item.optString("id", "")
+                if (id.isBlank()) continue
+                val updatedAt = item.optLong("updatedAt", 0L)
+                db.update(table, cv, "id = ? AND updated_at <= ?", arrayOf(id, updatedAt.toString()))
+            } else {
+                val id = items.optString(i, "")
+                if (id.isBlank()) continue
+                db.update(table, cv, "id = ?", arrayOf(id))
+            }
         }
     }
 
@@ -680,7 +863,7 @@ class ChatRepository(context: Context) {
 
     private fun hasDefaultProvider(db: SQLiteDatabase, excludeId: String): Boolean {
         return db.rawQuery(
-            "SELECT COUNT(*) FROM providers WHERE is_default = 1 AND id != ?",
+            "SELECT COUNT(*) FROM providers WHERE is_default = 1 AND is_deleted = 0 AND id != ?",
             arrayOf(excludeId)
         ).use { c -> c.moveToFirst() && c.getInt(0) > 0 }
     }

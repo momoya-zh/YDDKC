@@ -10,6 +10,7 @@ export interface ProviderConfig {
   temperature: number
   maxContext: number
   isDefault: boolean
+  isDeleted?: boolean
   remoteId?: string | null
   syncStatus?: number
   createdAt: number
@@ -22,6 +23,7 @@ export interface ChatSession {
   providerId: string
   model: string
   systemPrompt: string
+  isDeleted?: boolean
   remoteId?: string | null
   syncStatus?: number
   createdAt: number
@@ -39,9 +41,11 @@ export interface ChatMessage {
   content: string
   reasoning: string
   status: MessageStatus
+  isDeleted?: boolean
   remoteId?: string | null
   syncStatus?: number
   createdAt: number
+  updatedAt?: number
 }
 
 export interface DbStats {
@@ -59,6 +63,7 @@ export interface SyncConfig {
   backendUrl: string
   enabled: boolean
   lastSyncAt: number | null
+  syncCursor: number
   token: string
   username: string
 }
@@ -88,9 +93,15 @@ export interface PendingSyncPayload {
 
 export interface PullSyncResponse {
   serverTime: number
+  nextCursor?: number
   providers: Array<Record<string, unknown>>
   sessions: Array<Record<string, unknown>>
   messages: Array<Record<string, unknown>>
+}
+
+export interface SyncedItemRef {
+  id: string
+  updatedAt: number
 }
 
 export interface SyncMergeResult {

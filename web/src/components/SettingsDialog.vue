@@ -149,7 +149,7 @@ function handleThemeChange(event: Event) {
           <mdui-divider></mdui-divider>
 
           <div class="field-group">
-            <div class="field-label">二期云后台地址 (预留接口)</div>
+            <div class="field-label">云同步后端地址</div>
             <mdui-text-field
               label="Backend URL"
               placeholder="http://192.168.1.100:8000"

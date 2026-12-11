@@ -53,9 +53,11 @@ export const useChatStore = defineStore('chat', () => {
     backendUrl: '',
     enabled: false,
     lastSyncAt: null,
+    syncCursor: 0,
     token: '',
     username: '',
   })
+  let syncOwner = ''
   const cloudStats = ref<CloudStats | null>(null)
   const isSyncing = ref(false)
   const isAuthLoading = ref(false)
@@ -110,9 +112,27 @@ export const useChatStore = defineStore('chat', () => {
     applyThemeAndSystemBar()
   }
 
+  function resetSyncCursor() {
+    syncConfig.value.syncCursor = 0
+    syncConfig.value.lastSyncAt = null
+    bridge.saveSetting('syncCursor', '0')
+    bridge.saveSetting('lastSyncAt', '')
+  }
+
   function setSyncBackendUrl(url: string) {
+    const prevNorm = syncConfig.value.backendUrl.trim().replace(/\/+$/, '')
+    const nextNorm = url.trim().replace(/\/+$/, '')
     syncConfig.value.backendUrl = url
     bridge.saveSetting('backendUrl', url)
+    if (prevNorm !== nextNorm) {
+      resetSyncCursor()
+      if (syncConfig.value.token) {
+        persistAuth('', '')
+        cloudStats.value = null
+      }
+      syncOwner = ''
+      bridge.saveSetting('syncOwner', '')
+    }
   }
 
   function refreshDbStats() {
@@ -140,6 +160,12 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const fn = mode === 'login' ? loginAccount : registerAccount
       const res = await fn(url, username.trim(), password)
+      const nextOwner = `${res.user.username}@${url.replace(/\/+$/, '')}`
+      if (syncOwner && syncOwner !== nextOwner) {
+        resetSyncCursor()
+      }
+      syncOwner = nextOwner
+      bridge.saveSetting('syncOwner', nextOwner)
       persistAuth(res.token, res.user.username)
       showToast(mode === 'login' ? '登录成功' : '注册成功，已自动登录')
       await refreshCloudProfile()
@@ -155,6 +181,9 @@ export const useChatStore = defineStore('chat', () => {
 
   function logout() {
     persistAuth('', '')
+    resetSyncCursor()
+    syncOwner = ''
+    bridge.saveSetting('syncOwner', '')
     cloudStats.value = null
     showToast('已退出登录')
   }
@@ -176,7 +205,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function syncNow() {
-    const { backendUrl, token, lastSyncAt } = syncConfig.value
+    const { backendUrl, token, syncCursor } = syncConfig.value
     if (!backendUrl.trim() || !token) {
       showToast('请先登录')
       return
@@ -184,9 +213,16 @@ export const useChatStore = defineStore('chat', () => {
     if (isSyncing.value) return
     isSyncing.value = true
     try {
-      const out = await syncWithBackend(backendUrl, token, lastSyncAt)
-      syncConfig.value.lastSyncAt = out.serverTime
-      bridge.saveSetting('lastSyncAt', String(out.serverTime))
+      const out = await syncWithBackend(backendUrl, token, syncCursor)
+      syncConfig.value.syncCursor = out.nextCursor
+      bridge.saveSetting('syncCursor', String(out.nextCursor))
+      const now = Date.now()
+      syncConfig.value.lastSyncAt = now
+      bridge.saveSetting('lastSyncAt', String(now))
+      if (!syncOwner && syncConfig.value.username) {
+        syncOwner = `${syncConfig.value.username}@${backendUrl.trim().replace(/\/+$/, '')}`
+        bridge.saveSetting('syncOwner', syncOwner)
+      }
 
       providers.value = bridge.getProviders()
       sessions.value = bridge.getSessions()
@@ -209,6 +245,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   function init() {
+    bridge.recoverInterruptedStreams()
     const settings = bridge.getSettings()
     if (settings.themeMode === 'light' || settings.themeMode === 'dark' || settings.themeMode === 'auto') {
       themeMode.value = settings.themeMode
@@ -222,6 +259,8 @@ export const useChatStore = defineStore('chat', () => {
     syncConfig.value.token = settings.authToken || ''
     syncConfig.value.username = settings.authUsername || ''
     syncConfig.value.lastSyncAt = settings.lastSyncAt ? Number(settings.lastSyncAt) : null
+    syncConfig.value.syncCursor = settings.syncCursor ? Number(settings.syncCursor) || 0 : 0
+    syncOwner = settings.syncOwner || ''
 
     applyThemeAndSystemBar()
     if (typeof window !== 'undefined' && window.matchMedia) {

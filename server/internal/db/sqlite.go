@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS cloud_providers (
 	is_deleted INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
+	server_updated_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, id),
 	FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -43,6 +44,7 @@ CREATE TABLE IF NOT EXISTS cloud_sessions (
 	is_deleted INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
+	server_updated_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, id),
 	FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS cloud_messages (
 	is_deleted INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
+	server_updated_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (user_id, id),
 	FOREIGN KEY (user_id, session_id) REFERENCES cloud_sessions(user_id, id) ON DELETE CASCADE
 );
@@ -100,5 +103,54 @@ func Open(dbPath string) (*sql.DB, error) {
 		_ = database.Close()
 		return nil, err
 	}
+	if err := migrate(database); err != nil {
+		_ = database.Close()
+		return nil, err
+	}
 	return database, nil
+}
+
+func migrate(database *sql.DB) error {
+	tables := []string{"cloud_providers", "cloud_sessions", "cloud_messages"}
+	for _, table := range tables {
+		hasCol, err := hasColumn(database, table, "server_updated_at")
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := database.Exec("ALTER TABLE " + table + " ADD COLUMN server_updated_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+			if _, err := database.Exec("UPDATE " + table + " SET server_updated_at = updated_at WHERE server_updated_at = 0"); err != nil {
+				return err
+			}
+		}
+		if _, err := database.Exec("CREATE INDEX IF NOT EXISTS idx_" + table + "_server_updated ON " + table + "(user_id, server_updated_at)"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hasColumn(database *sql.DB, table, column string) (bool, error) {
+	rows, err := database.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dfltValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

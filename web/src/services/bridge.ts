@@ -6,6 +6,7 @@ import type {
   PendingSyncPayload,
   ProviderConfig,
   PullSyncResponse,
+  SyncedItemRef,
   SyncMergeResult,
 } from '../types/chat'
 
@@ -70,13 +71,30 @@ export const bridge = {
     return () => listeners.delete(cb)
   },
 
+  recoverInterruptedStreams(): void {
+    if (hasNativeBridge()) return
+    const now = Date.now()
+    const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    let changed = false
+    list.forEach((m) => {
+      if (!m.isDeleted && m.status === 'streaming') {
+        m.content = m.content || '（生成已中断）'
+        m.status = 'done'
+        m.syncStatus = 0
+        m.updatedAt = now
+        changed = true
+      }
+    })
+    if (changed) writeLocal(STORAGE_KEYS.messages, list)
+  },
+
   getProviders(): ProviderConfig[] {
     if (hasNativeBridge()) {
       return JSON.parse(window.AndroidBridge!.getProviders()) as ProviderConfig[]
     }
-    return readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, []).sort(
-      (a, b) => Number(b.isDefault) - Number(a.isDefault) || b.updatedAt - a.updatedAt
-    )
+    return readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
+      .filter((p) => !p.isDeleted)
+      .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || b.updatedAt - a.updatedAt)
   },
 
   saveProvider(provider: Partial<ProviderConfig>): ProviderConfig {
@@ -87,12 +105,16 @@ export const bridge = {
     const now = Date.now()
     const id = provider.id || makeId()
     let isDefault = Boolean(provider.isDefault)
-    if (!list.some((p) => p.id !== id && p.isDefault) && !isDefault) {
+    if (!list.some((p) => !p.isDeleted && p.id !== id && p.isDefault) && !isDefault) {
       isDefault = true
     }
     if (isDefault) {
       list.forEach((p) => {
-        if (p.id !== id) p.isDefault = false
+        if (!p.isDeleted && p.id !== id && p.isDefault) {
+          p.isDefault = false
+          p.syncStatus = 0
+          p.updatedAt = now
+        }
       })
     }
     const existing = list.find((p) => p.id === id)
@@ -106,6 +128,7 @@ export const bridge = {
       temperature: provider.temperature ?? 0.7,
       maxContext: provider.maxContext ?? 20,
       isDefault,
+      isDeleted: false,
       syncStatus: 0,
       createdAt: existing?.createdAt || provider.createdAt || now,
       updatedAt: now,
@@ -120,13 +143,25 @@ export const bridge = {
     if (hasNativeBridge()) {
       return window.AndroidBridge!.deleteProvider(id)
     }
+    const now = Date.now()
     const list = readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
-    const target = list.find((p) => p.id === id)
-    const next = list.filter((p) => p.id !== id)
-    if (target?.isDefault && next.length > 0) {
-      next[0].isDefault = true
+    const target = list.find((p) => p.id === id && !p.isDeleted)
+    if (!target) return false
+    target.isDeleted = true
+    target.isDefault = false
+    target.syncStatus = 0
+    target.updatedAt = now
+    if (target.isDefault || !list.some((p) => !p.isDeleted && p.isDefault)) {
+      const nextActive = list
+        .filter((p) => !p.isDeleted)
+        .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+      if (nextActive) {
+        nextActive.isDefault = true
+        nextActive.syncStatus = 0
+        nextActive.updatedAt = now
+      }
     }
-    writeLocal(STORAGE_KEYS.providers, next)
+    writeLocal(STORAGE_KEYS.providers, list)
     return true
   },
 
@@ -134,8 +169,8 @@ export const bridge = {
     if (hasNativeBridge()) {
       return JSON.parse(window.AndroidBridge!.getSessions()) as ChatSession[]
     }
-    const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
-    const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, []).filter((s) => !s.isDeleted)
+    const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []).filter((m) => !m.isDeleted)
     return sessions
       .map((s) => ({
         ...s,
@@ -156,6 +191,7 @@ export const bridge = {
       providerId: session.providerId || '',
       model: session.model || '',
       systemPrompt: session.systemPrompt || '',
+      isDeleted: false,
       syncStatus: 0,
       createdAt: now,
       updatedAt: now,
@@ -174,7 +210,7 @@ export const bridge = {
     const now = Date.now()
     const idx = list.findIndex((s) => s.id === session.id)
     if (idx >= 0) {
-      list[idx] = { ...list[idx], ...session, updatedAt: now }
+      list[idx] = { ...list[idx], ...session, syncStatus: 0, updatedAt: now }
       writeLocal(STORAGE_KEYS.sessions, list)
       return list[idx]
     }
@@ -185,11 +221,28 @@ export const bridge = {
     if (hasNativeBridge()) {
       return window.AndroidBridge!.deleteSession(id)
     }
-    const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, []).filter((s) => s.id !== id)
-    const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []).filter((m) => m.sessionId !== id)
+    const now = Date.now()
+    const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
+    let deleted = false
+    sessions.forEach((s) => {
+      if (s.id === id && !s.isDeleted) {
+        s.isDeleted = true
+        s.syncStatus = 0
+        s.updatedAt = now
+        deleted = true
+      }
+    })
+    const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    messages.forEach((m) => {
+      if (m.sessionId === id && !m.isDeleted) {
+        m.isDeleted = true
+        m.syncStatus = 0
+        m.updatedAt = now
+      }
+    })
     writeLocal(STORAGE_KEYS.sessions, sessions)
     writeLocal(STORAGE_KEYS.messages, messages)
-    return true
+    return deleted
   },
 
   getMessages(sessionId: string): ChatMessage[] {
@@ -197,7 +250,7 @@ export const bridge = {
       return JSON.parse(window.AndroidBridge!.getMessages(sessionId)) as ChatMessage[]
     }
     return readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
-      .filter((m) => m.sessionId === sessionId)
+      .filter((m) => m.sessionId === sessionId && !m.isDeleted)
       .sort((a, b) => a.createdAt - b.createdAt)
   },
 
@@ -214,8 +267,10 @@ export const bridge = {
       content: msg.content || '',
       reasoning: msg.reasoning || '',
       status: msg.status || 'done',
+      isDeleted: false,
       syncStatus: 0,
       createdAt: msg.createdAt || now,
+      updatedAt: msg.createdAt || now,
     }
     list.push(created)
     writeLocal(STORAGE_KEYS.messages, list)
@@ -236,7 +291,7 @@ export const bridge = {
     const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
     const idx = list.findIndex((m) => m.id === msg.id)
     if (idx >= 0) {
-      list[idx] = { ...list[idx], ...msg }
+      list[idx] = { ...list[idx], ...msg, syncStatus: 0, updatedAt: Date.now() }
       writeLocal(STORAGE_KEYS.messages, list)
     }
   },
@@ -245,16 +300,34 @@ export const bridge = {
     if (hasNativeBridge()) {
       return window.AndroidBridge!.deleteMessage(id)
     }
-    const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []).filter((m) => m.id !== id)
+    const now = Date.now()
+    const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    let deleted = false
+    list.forEach((m) => {
+      if (m.id === id && !m.isDeleted) {
+        m.isDeleted = true
+        m.syncStatus = 0
+        m.updatedAt = now
+        deleted = true
+      }
+    })
     writeLocal(STORAGE_KEYS.messages, list)
-    return true
+    return deleted
   },
 
   clearSessionMessages(sessionId: string): boolean {
     if (hasNativeBridge()) {
       return window.AndroidBridge!.clearSessionMessages(sessionId)
     }
-    const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []).filter((m) => m.sessionId !== sessionId)
+    const now = Date.now()
+    const list = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    list.forEach((m) => {
+      if (m.sessionId === sessionId && !m.isDeleted) {
+        m.isDeleted = true
+        m.syncStatus = 0
+        m.updatedAt = now
+      }
+    })
     writeLocal(STORAGE_KEYS.messages, list)
     return true
   },
@@ -283,15 +356,22 @@ export const bridge = {
     const providers = readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
     const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
     const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
+    const activeProviders = providers.filter((p) => !p.isDeleted)
+    const activeSessions = sessions.filter((s) => !s.isDeleted)
+    const activeMessages = messages.filter((m) => !m.isDeleted)
+    const pendingCount =
+      providers.filter((p) => p.syncStatus !== 1).length +
+      sessions.filter((s) => s.syncStatus !== 1).length +
+      messages.filter((m) => m.syncStatus !== 1 && m.status !== 'streaming').length
     return {
       engine: 'Web LocalStorage (Dev)',
       dbName: 'localStorage',
       dbPath: 'browser://localStorage',
-      dbVersion: 1,
-      providerCount: providers.length,
-      sessionCount: sessions.length,
-      messageCount: messages.length,
-      pendingSyncCount: providers.length + sessions.length + messages.length,
+      dbVersion: 2,
+      providerCount: activeProviders.length,
+      sessionCount: activeSessions.length,
+      messageCount: activeMessages.length,
+      pendingSyncCount: pendingCount,
     }
   },
 
@@ -303,12 +383,14 @@ export const bridge = {
       {
         exportedAt: Date.now(),
         version: 1,
-        providers: readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, []).map((p) => ({
-          ...p,
-          apiKey: p.apiKey ? '***' : '',
-        })),
-        sessions: readLocal<ChatSession[]>(STORAGE_KEYS.sessions, []),
-        messages: readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []),
+        providers: readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
+          .filter((p) => !p.isDeleted)
+          .map((p) => ({
+            ...p,
+            apiKey: p.apiKey ? '***' : '',
+          })),
+        sessions: readLocal<ChatSession[]>(STORAGE_KEYS.sessions, []).filter((s) => !s.isDeleted),
+        messages: readLocal<ChatMessage[]>(STORAGE_KEYS.messages, []).filter((m) => !m.isDeleted),
         settings: readLocal<Record<string, string>>(STORAGE_KEYS.settings, {}),
       },
       null,
@@ -322,25 +404,46 @@ export const bridge = {
     }
     const providers = readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
       .filter((p) => p.syncStatus !== 1)
-      .map(({ apiKey: _apiKey, ...rest }) => ({ ...rest, isDeleted: false }))
+      .map(({ apiKey: _apiKey, ...rest }) => ({ ...rest, isDeleted: Boolean(rest.isDeleted) }))
     const allMessages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
     const pendingMessages = allMessages.filter((m) => m.syncStatus !== 1 && m.status !== 'streaming')
     const pendingSessionIds = new Set(pendingMessages.map((m) => m.sessionId))
     const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
       .filter((s) => s.syncStatus !== 1 || pendingSessionIds.has(s.id))
-      .map((s) => ({ ...s, isDeleted: false }))
-    const messages = pendingMessages.map((m) => ({ ...m, isDeleted: false }))
+      .map((s) => ({ ...s, isDeleted: Boolean(s.isDeleted) }))
+    const messages = pendingMessages.map((m) => ({
+      ...m,
+      isDeleted: Boolean(m.isDeleted),
+      updatedAt: m.updatedAt ?? m.createdAt,
+    }))
     return { providers, sessions, messages }
   },
 
-  markSynced(ids: { providerIds: string[]; sessionIds: string[]; messageIds: string[] }): boolean {
+  markSynced(ids: {
+    providerIds: Array<string | SyncedItemRef>
+    sessionIds: Array<string | SyncedItemRef>
+    messageIds: Array<string | SyncedItemRef>
+  }): boolean {
     if (hasNativeBridge()) {
       return window.AndroidBridge!.markSynced(JSON.stringify(ids))
     }
-    const mark = <T extends { id: string; syncStatus?: number }>(key: string, list: string[]) => {
+    const mark = <T extends { id: string; syncStatus?: number; updatedAt?: number; createdAt?: number }>(
+      key: string,
+      refs: Array<string | SyncedItemRef>
+    ) => {
+      const refMap = new Map<string, number | null>()
+      refs.forEach((r) => {
+        if (typeof r === 'string') refMap.set(r, null)
+        else refMap.set(r.id, r.updatedAt)
+      })
       const items = readLocal<T[]>(key, [])
       items.forEach((it) => {
-        if (list.includes(it.id)) it.syncStatus = 1
+        if (!refMap.has(it.id)) return
+        const maxTs = refMap.get(it.id)
+        const itemTs = it.updatedAt ?? it.createdAt ?? 0
+        if (maxTs === null || maxTs === undefined || itemTs <= maxTs) {
+          it.syncStatus = 1
+        }
       })
       writeLocal(key, items)
     }
@@ -356,52 +459,96 @@ export const bridge = {
     }
     const result: SyncMergeResult = { providersMerged: 0, sessionsMerged: 0, messagesMerged: 0 }
 
-    let providers = readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
+    const providers = readLocal<ProviderConfig[]>(STORAGE_KEYS.providers, [])
     for (const r of payload.providers as unknown as Array<ProviderConfig & { isDeleted?: boolean }>) {
+      const idx = providers.findIndex((p) => p.id === r.id)
+      if (idx >= 0 && r.updatedAt < providers[idx].updatedAt) continue
       if (r.isDeleted) {
-        providers = providers.filter((p) => p.id !== r.id)
-        result.providersMerged++
+        if (idx >= 0) {
+          const wasActive = !providers[idx].isDeleted
+          providers[idx] = { ...providers[idx], isDeleted: true, isDefault: false, syncStatus: 1, updatedAt: r.updatedAt }
+          if (wasActive) result.providersMerged++
+        }
         continue
       }
-      const idx = providers.findIndex((p) => p.id === r.id)
       if (idx >= 0) {
-        if (r.updatedAt < providers[idx].updatedAt) continue
-        providers[idx] = { ...providers[idx], ...r, apiKey: providers[idx].apiKey, isDefault: providers[idx].isDefault, syncStatus: 1 }
+        providers[idx] = {
+          ...providers[idx],
+          ...r,
+          apiKey: providers[idx].apiKey,
+          isDefault: providers[idx].isDefault,
+          isDeleted: false,
+          syncStatus: 1,
+        }
       } else {
-        providers.push({ ...r, apiKey: '', isDefault: providers.length === 0 && Boolean(r.isDefault), syncStatus: 1 })
+        providers.push({
+          ...r,
+          apiKey: '',
+          isDefault: Boolean(r.isDefault),
+          isDeleted: false,
+          syncStatus: 1,
+        })
       }
       result.providersMerged++
     }
+    const activeProviders = providers.filter((p) => !p.isDeleted)
+    if (activeProviders.length > 0) {
+      const defaults = activeProviders.filter((p) => p.isDefault)
+      if (defaults.length === 0) {
+        const top = [...activeProviders].sort((a, b) => b.updatedAt - a.updatedAt)[0]
+        if (top) top.isDefault = true
+      } else if (defaults.length > 1) {
+        const keep = [...defaults].sort((a, b) => b.updatedAt - a.updatedAt)[0]
+        activeProviders.forEach((p) => {
+          p.isDefault = p.id === keep.id
+        })
+      }
+    }
     writeLocal(STORAGE_KEYS.providers, providers)
 
-    let sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
+    const sessions = readLocal<ChatSession[]>(STORAGE_KEYS.sessions, [])
+    const messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
     for (const r of payload.sessions as unknown as Array<ChatSession & { isDeleted?: boolean }>) {
+      const idx = sessions.findIndex((s) => s.id === r.id)
+      if (idx >= 0 && r.updatedAt < sessions[idx].updatedAt) continue
       if (r.isDeleted) {
-        sessions = sessions.filter((s) => s.id !== r.id)
-        result.sessionsMerged++
+        if (idx >= 0) {
+          const wasActive = !sessions[idx].isDeleted
+          sessions[idx] = { ...sessions[idx], isDeleted: true, syncStatus: 1, updatedAt: r.updatedAt }
+          messages.forEach((m) => {
+            if (m.sessionId === r.id && !m.isDeleted && (m.updatedAt ?? m.createdAt) <= r.updatedAt) {
+              m.isDeleted = true
+              m.syncStatus = 1
+              m.updatedAt = r.updatedAt
+            }
+          })
+          if (wasActive) result.sessionsMerged++
+        }
         continue
       }
-      const idx = sessions.findIndex((s) => s.id === r.id)
       if (idx >= 0) {
-        if (r.updatedAt < sessions[idx].updatedAt) continue
-        sessions[idx] = { ...sessions[idx], ...r, syncStatus: 1 }
+        sessions[idx] = { ...sessions[idx], ...r, isDeleted: false, syncStatus: 1 }
       } else {
-        sessions.push({ ...r, syncStatus: 1 })
+        sessions.push({ ...r, isDeleted: false, syncStatus: 1 })
       }
       result.sessionsMerged++
     }
     writeLocal(STORAGE_KEYS.sessions, sessions)
 
-    let messages = readLocal<ChatMessage[]>(STORAGE_KEYS.messages, [])
     for (const r of payload.messages as unknown as Array<ChatMessage & { isDeleted?: boolean }>) {
+      const remoteUpdated = r.updatedAt ?? r.createdAt
+      const idx = messages.findIndex((m) => m.id === r.id)
+      if (idx >= 0 && remoteUpdated < (messages[idx].updatedAt ?? messages[idx].createdAt)) continue
       if (r.isDeleted) {
-        messages = messages.filter((m) => m.id !== r.id)
-        result.messagesMerged++
+        if (idx >= 0) {
+          const wasActive = !messages[idx].isDeleted
+          messages[idx] = { ...messages[idx], isDeleted: true, syncStatus: 1, updatedAt: remoteUpdated }
+          if (wasActive) result.messagesMerged++
+        }
         continue
       }
-      if (!sessions.some((s) => s.id === r.sessionId)) continue
-      const idx = messages.findIndex((m) => m.id === r.id)
-      const merged = { ...r, syncStatus: 1 }
+      if (!sessions.some((s) => s.id === r.sessionId && !s.isDeleted)) continue
+      const merged: ChatMessage = { ...r, isDeleted: false, syncStatus: 1, updatedAt: remoteUpdated }
       if (idx >= 0) messages[idx] = merged
       else messages.push(merged)
       result.messagesMerged++

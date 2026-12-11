@@ -25,6 +25,7 @@ class ChatDatabaseHelper(context: Context) :
                 temperature REAL NOT NULL DEFAULT 0.7,
                 max_context INTEGER NOT NULL DEFAULT 20,
                 is_default INTEGER NOT NULL DEFAULT 0,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
                 remote_id TEXT,
                 sync_status INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
@@ -41,6 +42,7 @@ class ChatDatabaseHelper(context: Context) :
                 provider_id TEXT,
                 model TEXT NOT NULL DEFAULT '',
                 system_prompt TEXT NOT NULL DEFAULT '',
+                is_deleted INTEGER NOT NULL DEFAULT 0,
                 remote_id TEXT,
                 sync_status INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
@@ -58,9 +60,11 @@ class ChatDatabaseHelper(context: Context) :
                 content TEXT NOT NULL,
                 reasoning TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'done',
+                is_deleted INTEGER NOT NULL DEFAULT 0,
                 remote_id TEXT,
                 sync_status INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )
             """.trimIndent()
@@ -85,11 +89,37 @@ class ChatDatabaseHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Reserved for future schema migrations.
+        if (oldVersion < 2) {
+            if (!hasColumn(db, "providers", "is_deleted")) {
+                db.execSQL("ALTER TABLE providers ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+            }
+            if (!hasColumn(db, "sessions", "is_deleted")) {
+                db.execSQL("ALTER TABLE sessions ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+            }
+            if (!hasColumn(db, "messages", "is_deleted")) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0")
+            }
+            if (!hasColumn(db, "messages", "updated_at")) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+            }
+            db.execSQL("UPDATE messages SET updated_at = created_at WHERE updated_at = 0")
+        }
+    }
+
+    private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0 && cursor.getString(nameIdx) == column) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     companion object {
         const val DB_NAME = "ai_chat.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }

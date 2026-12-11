@@ -83,18 +83,19 @@ export interface SyncOutcome {
   pushed: number
   pulled: number
   serverTime: number
+  nextCursor: number
 }
 
 /**
  * Bidirectional sync:
  * 1. push local rows with sync_status = 0 (API keys are never included)
- * 2. mark them as synced
- * 3. pull everything changed on the server since lastSyncAt and merge into local SQLite
+ * 2. mark them as synced (only if not modified during flight)
+ * 3. pull everything changed on the server since syncCursor and merge into local SQLite
  */
 export async function syncWithBackend(
   baseUrl: string,
   token: string,
-  lastSyncAt: number | null
+  syncCursor: number
 ): Promise<SyncOutcome> {
   const pending = bridge.getPendingSync()
   const pushedCount =
@@ -103,13 +104,22 @@ export async function syncWithBackend(
   if (pushedCount > 0) {
     await request(baseUrl, '/api/sync/push', { method: 'POST', token, body: pending })
     bridge.markSynced({
-      providerIds: pending.providers.map((p) => String(p.id)),
-      sessionIds: pending.sessions.map((s) => String(s.id)),
-      messageIds: pending.messages.map((m) => String(m.id)),
+      providerIds: pending.providers.map((p) => ({
+        id: String(p.id),
+        updatedAt: Number(p.updatedAt ?? p.createdAt ?? 0),
+      })),
+      sessionIds: pending.sessions.map((s) => ({
+        id: String(s.id),
+        updatedAt: Number(s.updatedAt ?? s.createdAt ?? 0),
+      })),
+      messageIds: pending.messages.map((m) => ({
+        id: String(m.id),
+        updatedAt: Number(m.updatedAt ?? m.createdAt ?? 0),
+      })),
     })
   }
 
-  const since = lastSyncAt ?? 0
+  const since = syncCursor || 0
   const pulled = await request<PullSyncResponse>(baseUrl, `/api/sync/pull?since=${since}`, { token })
   const merge = bridge.applyRemoteSync(pulled)
 
@@ -117,5 +127,6 @@ export async function syncWithBackend(
     pushed: pushedCount,
     pulled: merge.providersMerged + merge.sessionsMerged + merge.messagesMerged,
     serverTime: pulled.serverTime,
+    nextCursor: pulled.nextCursor ?? pulled.serverTime,
   }
 }
