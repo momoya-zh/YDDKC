@@ -1,0 +1,33 @@
+# Local / IDE / OS / Assistant
+local.properties
+*.iml
+.idea/
+.workbuddy/
+.DS_Store
+Thumbs.db
+
+# Android / Gradle / Kotlin build artifacts
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Web dependencies & build artifacts (including Android WebView bundle output)
+web/node_modules/
+web/dist/
+app/src/main/assets/web/
+
+# Go server build artifacts & runtime data
+server/data/
+server/yddkc-server
+server/yddkc-server.exe
+server/*.db
+server/*.db-shm
+server/*.db-wal
